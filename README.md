@@ -58,6 +58,14 @@ GOOS=darwin  GOARCH=arm64 go build -o dist/imagearc-macos-arm64     ./cmd/imagea
 imagearc caption ./photos --provider ollama --model llava --recurse
 ```
 
+Tags only, no caption. One word per tag, for search: `car`, `red`, `drawing`.
+A re-tag replaces the tags ImageArc added before. Your own keywords stay.
+`--skip-tagged` skips files ImageArc already tagged.
+
+```
+imagearc caption ./photos --tags-only --skip-tagged
+```
+
 Dry run (caption only, no metadata written):
 
 ```
@@ -128,7 +136,7 @@ but metadata changes, and the pixel data is untouched by ExifTool tag writes).
 ## Use with Shotwell / other photo managers
 
 ImageArc writes standard IPTC/XMP, so photo managers that read embedded
-metadata (Shotwell, digiKam, Lightroom, darktable) pick up the AI captions and
+metadata (Shotwell, digiKam, Lightroom, darktable, XnView MP) pick up the AI captions and
 keywords as tags — no plugin needed. A right-click **"Caption with ImageArc"**
 action for GNOME Files/Nemo/Caja and the Shotwell workflow are in
 [integrations/](integrations/README.md).

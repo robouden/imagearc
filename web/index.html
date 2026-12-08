@@ -52,6 +52,8 @@
     <div class="toggles">
       <label class="check"><input id="recurse" type="checkbox" checked><span>Recurse subfolders</span></label>
       <label class="check"><input id="dryrun" type="checkbox"><span>Dry run</span></label>
+      <label class="check"><input id="tagsonly" type="checkbox"><span>Tags only (no caption)</span></label>
+      <label class="check"><input id="skiptagged" type="checkbox"><span>Skip files already tagged</span></label>
     </div>
     <button id="start" class="btn">Start batch</button>
     <div id="progress" class="progress" hidden>
@@ -68,7 +70,7 @@
   <section class="panel wide" data-panel="library">
     <div class="lib-bar">
       <input id="lib-q" type="text" placeholder="Search captions &amp; keywords…">
-      <input id="lib-keyword" type="text" placeholder="keyword filter">
+      <input id="lib-keyword" type="text" placeholder="tags, e.g. car, red">
       <button id="lib-search" class="btn">Search</button>
       <button id="lib-refresh" class="btn ghost" title="Re-scan indexed folders for new/changed photos">↻ Refresh</button>
     </div>

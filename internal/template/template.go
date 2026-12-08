@@ -32,7 +32,7 @@ func Load(path string) (*Template, error) {
 // Template fields take precedence for byline/location; keywords/caption are prefixed.
 func (t *Template) Apply(caption string, keywords []string) (outCaption string, outKeywords []string, byline, location string) {
 	outCaption = caption
-	if t.CaptionPrefix != "" {
+	if t.CaptionPrefix != "" && caption != "" { // tags-only runs have no caption
 		outCaption = t.CaptionPrefix + " " + caption
 	}
 	outKeywords = append(append([]string{}, t.KeywordsPrefix...), keywords...)

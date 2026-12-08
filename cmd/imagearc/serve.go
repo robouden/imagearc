@@ -2,7 +2,9 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"runtime"
 
@@ -20,14 +22,24 @@ func newServeCmd() *cobra.Command {
 			mux := http.NewServeMux()
 			s.routes(mux)
 
-			go s.rescanSources() // catch changes made while offline
+			host, _, err := net.SplitHostPort(addr)
+			if err != nil {
+				return fmt.Errorf("bad --addr %q: %w", addr, err)
+			}
+			s.loopback = isLoopbackHost(host)
+			if !s.loopback {
+				fmt.Fprintf(os.Stderr, "warning: serving on %s with no authentication; "+
+					"anyone who can reach it can read and change image files this user can access\n", addr)
+			}
+
 			s.startWatching()    // live-index future changes
+			go s.rescanSources() // catch changes made while offline
 
 			url := "http://" + addr
 			fmt.Printf("ImageArc serving at %s\n", url)
 			go openBrowser(url)
 
-			return http.ListenAndServe(addr, mux)
+			return http.ListenAndServe(addr, s.guard(mux))
 		},
 	}
 
