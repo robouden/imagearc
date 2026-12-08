@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,9 +54,10 @@ func CheckExifTool() error {
 // SidecarPath returns the .xmp sidecar path used for RAW files.
 func SidecarPath(path string) string { return path + ".xmp" }
 
-// ModTime returns the newest modification time (Unix seconds) of path and,
-// for RAW files, its sidecar, so metadata edits in the sidecar count as changes.
-// It returns 0 if path cannot be read.
+// ModTime returns a change stamp for the index freshness check: the file's
+// modification time (Unix seconds). For a RAW file with a sidecar it mixes in
+// the sidecar's time, so a change to either file, or adding or removing the
+// sidecar, changes the stamp. It returns 0 if path cannot be read.
 func ModTime(path string) int64 {
 	fi, err := os.Stat(path)
 	if err != nil {
@@ -63,8 +65,10 @@ func ModTime(path string) int64 {
 	}
 	mt := fi.ModTime().Unix()
 	if IsRAW(path) {
-		if si, err := os.Stat(SidecarPath(path)); err == nil && si.ModTime().Unix() > mt {
-			mt = si.ModTime().Unix()
+		if si, err := os.Stat(SidecarPath(path)); err == nil {
+			h := fnv.New64a()
+			fmt.Fprintf(h, "%d/%d", fi.ModTime().UnixNano(), si.ModTime().UnixNano())
+			mt = int64(h.Sum64()>>1) | 1 // positive and never 0
 		}
 	}
 	return mt
@@ -99,14 +103,24 @@ func Read(path string) (Meta, error) {
 	}
 	m := fromMap(results[0])
 	if len(results) > 1 {
-		sc := fromMap(results[1])
+		r := results[1]
+		sc := fromMap(r)
 		m.Raw = sc.Raw
-		m.Caption = firstNonEmpty(sc.Caption, m.Caption)
-		m.Byline = firstNonEmpty(sc.Byline, m.Byline)
-		m.Location = firstNonEmpty(sc.Location, m.Location)
-		m.Headline = firstNonEmpty(sc.Headline, m.Headline)
+		// A field that is in the sidecar wins, even when empty: the editor
+		// clears a RAW field by writing an empty value to the sidecar, and
+		// the value embedded in the RAW must not come back.
+		pick := func(sv, mv string, keys ...string) string {
+			if hasAny(r, keys...) {
+				return sv
+			}
+			return mv
+		}
+		m.Caption = pick(sc.Caption, m.Caption, "Caption-Abstract", "Description")
+		m.Byline = pick(sc.Byline, m.Byline, "By-line", "Creator")
+		m.Location = pick(sc.Location, m.Location, "Sub-location", "Location")
+		m.Headline = pick(sc.Headline, m.Headline, "Headline")
 		m.Date = firstNonEmpty(sc.Date, m.Date)
-		if len(sc.Keywords) > 0 {
+		if hasAny(r, "Keywords", "Subject") {
 			m.Keywords = sc.Keywords
 		}
 		if sc.Lat != nil && sc.Lon != nil {
@@ -174,9 +188,26 @@ func firstVal(m map[string]any, keys ...string) any {
 	return nil
 }
 
+// firstString returns the first of keys in m as text. A list (exiftool
+// returns XMP dc:creator as an array when it has more than one name) is
+// joined with ", ".
 func firstString(m map[string]any, keys ...string) string {
-	s, _ := asString(firstVal(m, keys...))
+	v := firstVal(m, keys...)
+	if _, ok := v.([]any); ok {
+		return strings.Join(toStringSlice(v), ", ")
+	}
+	s, _ := asString(v)
 	return s
+}
+
+// hasAny reports whether any of keys is in m, even with an empty value.
+func hasAny(m map[string]any, keys ...string) bool {
+	for _, k := range keys {
+		if _, ok := m[k]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // asString converts an exiftool JSON value to text. exiftool emits values that
@@ -200,13 +231,13 @@ func toStringSlice(v any) []string {
 	case []any:
 		out := make([]string, 0, len(t))
 		for _, e := range t {
-			if s, ok := asString(e); ok {
+			if s, ok := asString(e); ok && s != "" {
 				out = append(out, s)
 			}
 		}
 		return out
 	default:
-		if s, ok := asString(t); ok {
+		if s, ok := asString(t); ok && s != "" {
 			return []string{s}
 		}
 		return nil
@@ -233,7 +264,13 @@ func buildWriteArgs(targetPath string, m Meta, overwriteOriginal, clear bool) []
 			args = append(args, "-IPTC:"+iptcTag+"="+val)
 		}
 		if xmpTag != "" {
-			args = append(args, "-"+xmpTag+"="+val)
+			op := "="
+			if val == "" && !iptc {
+				// In a sidecar, store an empty value instead of deleting
+				// the tag, so Read does not fall back to the RAW's value.
+				op = "^="
+			}
+			args = append(args, "-"+xmpTag+op+val)
 		}
 	}
 	set("Caption-Abstract", "XMP-dc:Description", m.Caption)

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 )
@@ -146,7 +147,8 @@ func (s *Store) IsFresh(path string, mtime int64) bool {
 
 // dirPrefix returns root with exactly one trailing separator.
 func dirPrefix(root string) string {
-	return strings.TrimRight(root, "/") + "/"
+	sep := string(filepath.Separator)
+	return strings.TrimRight(root, sep) + sep
 }
 
 // underClause matches path equal to root or beneath it. It compares a prefix
@@ -156,7 +158,8 @@ const underClause = "(path = ? OR substr(path, 1, ?) = ?)"
 
 func underArgs(root string) []any {
 	pre := dirPrefix(root)
-	return []any{root, len(pre), pre}
+	// SQLite substr counts characters, not bytes ("/p/café/").
+	return []any{root, utf8.RuneCountInString(pre), pre}
 }
 
 // PathsUnder returns indexed paths equal to root or beneath it. Without
@@ -174,7 +177,7 @@ func (s *Store) PathsUnder(root string, recurse bool) ([]string, error) {
 		if err := rows.Scan(&p); err != nil {
 			return nil, err
 		}
-		if !recurse && p != root && strings.Contains(p[len(pre):], "/") {
+		if !recurse && p != root && strings.ContainsRune(p[len(pre):], filepath.Separator) {
 			continue
 		}
 		out = append(out, p)

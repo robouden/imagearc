@@ -5,6 +5,7 @@ package catalog
 import (
 	"encoding/csv"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -21,30 +22,42 @@ type Row struct {
 
 var header = []string{"path", "filename", "caption", "keywords", "byline", "location", "date"}
 
-// Write writes rows to a CSV file at path, overwriting any existing file.
-func Write(path string, rows []Row) error {
-	f, err := os.Create(path)
+// Write writes rows to a CSV file at path, replacing any existing file. It
+// writes a temporary file in the same folder and renames it to path. A rename
+// replaces a symlink at path, not its target, so a link swapped in at path
+// cannot make Write overwrite another file.
+func Write(path string, rows []Row) (err error) {
+	f, err := os.CreateTemp(filepath.Dir(path), ".catalog-*.csv")
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if err != nil {
+			f.Close()
+			os.Remove(f.Name())
+		}
+	}()
 	w := csv.NewWriter(f)
-	if err := w.Write(header); err != nil {
-		f.Close()
+	if err = w.Write(header); err != nil {
 		return err
 	}
 	for _, r := range rows {
 		rec := []string{r.Path, r.Filename, r.Caption, r.Keywords, r.Byline, r.Location, r.Date}
-		if err := w.Write(rec); err != nil {
-			f.Close()
+		if err = w.Write(rec); err != nil {
 			return err
 		}
 	}
 	w.Flush() // flush and close errors (e.g. disk full) must reach the caller
-	if err := w.Error(); err != nil {
-		f.Close()
+	if err = w.Error(); err != nil {
 		return err
 	}
-	return f.Close()
+	if err = f.Chmod(0o644); err != nil {
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 // Read parses a CSV catalog file back into Rows.

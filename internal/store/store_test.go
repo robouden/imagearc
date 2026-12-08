@@ -44,3 +44,22 @@ func TestPathsUnder(t *testing.T) {
 		t.Error("DeleteTree wrong")
 	}
 }
+
+func TestPathsUnderUnicode(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "x.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	root := filepath.Join("/", "p", "café")
+	for _, p := range []string{filepath.Join(root, "1.jpg"), filepath.Join(root, "sub", "2.jpg"), filepath.Join("/", "p", "cafe", "3.jpg")} {
+		s.Upsert(Photo{Path: p})
+	}
+	if got, _ := s.PathsUnder(root, true); len(got) != 2 {
+		t.Errorf("recurse: %v", got)
+	}
+	s.DeleteTree(root)
+	if s.Has(filepath.Join(root, "1.jpg")) || !s.Has(filepath.Join("/", "p", "cafe", "3.jpg")) {
+		t.Error("DeleteTree wrong for non-ASCII root")
+	}
+}

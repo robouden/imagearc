@@ -115,7 +115,7 @@ func (s *server) addSource(path string, recurse bool) {
 	}
 	s.st.AddSource(path, recurse)
 	if s.wc != nil {
-		s.wc.addTree(path, recurse)
+		s.wc.setRoot(path, recurse)
 	}
 }
 
@@ -127,16 +127,25 @@ func absPath(path string) (string, error) {
 	return filepath.Abs(path)
 }
 
-// imagePath validates a client-supplied file path: it must be an image file
-// by extension. This keeps the file-serving and metadata endpoints from
-// reading or writing arbitrary files.
+// imagePath validates a client-supplied file path: it must be an existing
+// regular file with an image extension, also after symlinks are resolved (a
+// link named leak.jpg can point at any file). This keeps the file-serving and
+// metadata endpoints from reading or writing arbitrary files.
 func imagePath(path string) (string, error) {
 	p, err := absPath(path)
 	if err != nil {
 		return "", err
 	}
+	bad := fmt.Errorf("not an image file: %s", filepath.Base(p))
 	if !pipeline.IsImage(p) {
-		return "", fmt.Errorf("not an image file: %s", filepath.Base(p))
+		return "", bad
+	}
+	real, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return "", bad
+	}
+	if fi, err := os.Stat(real); err != nil || !fi.Mode().IsRegular() || !pipeline.IsImage(real) {
+		return "", bad
 	}
 	return p, nil
 }
@@ -393,11 +402,12 @@ func (s *server) handleStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-	w.WriteHeader(http.StatusOK)
-	flusher.Flush() // send headers now so the client's onopen fires before any job starts
-
+	// Subscribe before the headers go out: the client starts a job when
+	// onopen fires, and the job's first events must find this subscriber.
 	ch := s.bcast.subscribe()
 	defer s.bcast.unsubscribe(ch)
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush() // send headers now so the client's onopen fires before any job starts
 
 	ctx := r.Context()
 	for {

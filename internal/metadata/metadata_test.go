@@ -1,8 +1,11 @@
 package metadata
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestIsRAW(t *testing.T) {
@@ -96,5 +99,42 @@ func TestNumericValues(t *testing.T) {
 	m := fromMap(map[string]any{"Caption-Abstract": float64(1984), "Keywords": []any{"cat", float64(2024)}})
 	if m.Caption != "1984" || len(m.Keywords) != 2 || m.Keywords[1] != "2024" {
 		t.Errorf("got %q %v", m.Caption, m.Keywords)
+	}
+}
+
+func TestBuildWriteArgsSidecarClear(t *testing.T) {
+	args := strings.Join(buildWriteArgs("/p/a.cr2.xmp", Meta{}, true, true), "\n")
+	for _, want := range []string{"-XMP-dc:Description^=", "-XMP-dc:Subject^=", "-XMP-dc:Creator^=", "-XMP-iptcCore:Location^="} {
+		if !strings.Contains(args, want) {
+			t.Errorf("missing %q in %s", want, args)
+		}
+	}
+}
+
+func TestCreatorArray(t *testing.T) {
+	m := fromMap(map[string]any{"Creator": []any{"Alice", "Bob"}, "Subject": []any{"", "car"}})
+	if m.Byline != "Alice, Bob" {
+		t.Errorf("byline %q", m.Byline)
+	}
+	if len(m.Keywords) != 1 || m.Keywords[0] != "car" {
+		t.Errorf("keywords %v", m.Keywords)
+	}
+}
+
+func TestModTimeSidecar(t *testing.T) {
+	dir := t.TempDir()
+	raw := filepath.Join(dir, "a.cr2")
+	os.WriteFile(raw, nil, 0o644)
+	plain := ModTime(raw)
+	os.WriteFile(SidecarPath(raw), nil, 0o644)
+	old := time.Now().Add(-time.Hour) // sidecar older than the RAW
+	os.Chtimes(SidecarPath(raw), old, old)
+	with := ModTime(raw)
+	if with == plain || with == 0 {
+		t.Errorf("adding an older sidecar did not change the stamp")
+	}
+	os.Remove(SidecarPath(raw))
+	if ModTime(raw) != plain {
+		t.Errorf("removing the sidecar did not restore the stamp")
 	}
 }

@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -56,5 +57,28 @@ func TestSearch(t *testing.T) {
 	results = Search(rows, "nonexistent")
 	if len(results) != 0 {
 		t.Errorf("expected no matches, got %+v", results)
+	}
+}
+
+func TestWriteReplacesSymlinkNotTarget(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.txt")
+	os.WriteFile(target, []byte("keep"), 0o644)
+	out := filepath.Join(dir, "c.csv")
+	os.Symlink(target, out)
+	if err := Write(out, []Row{{Path: "/a.jpg"}}); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(target); string(b) != "keep" {
+		t.Errorf("symlink target changed: %q", b)
+	}
+	if fi, err := os.Lstat(out); err != nil || !fi.Mode().IsRegular() {
+		t.Errorf("output not a regular file: %v", err)
+	}
+	if rows, err := Read(out); err != nil || len(rows) != 1 {
+		t.Errorf("read back %v, %v", rows, err)
+	}
+	if m, _ := filepath.Glob(filepath.Join(dir, ".catalog-*")); len(m) != 0 {
+		t.Errorf("temp files left: %v", m)
 	}
 }

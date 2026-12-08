@@ -29,19 +29,39 @@
   }
 
   // openStream connects to /api/stream and resolves once connected, so a job
-  // started afterwards cannot publish its first events before we listen.
+  // started afterwards cannot publish its first events before we listen. If it
+  // cannot connect in time it closes the stream and rejects: a job started
+  // without a listener would leave the UI stuck. A stream lost after it opened
+  // is closed and reported as a "lost" event.
   function openStream(onEvent) {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       const es = new EventSource("/api/stream");
+      let open = false;
       es.onmessage = (ev) => {
         let evt;
         try { evt = JSON.parse(ev.data); } catch (e) { return; } // ignore malformed frames
         onEvent(evt, es);
       };
-      es.onopen = () => resolve(es);
-      setTimeout(() => resolve(es), 3000); // go on even if open is slow
+      es.onopen = () => { open = true; resolve(es); };
+      es.onerror = () => {
+        if (!open) return; // still connecting; the timeout decides
+        es.close();
+        onEvent({ status: "lost" }, es);
+      };
+      setTimeout(() => {
+        if (open) return;
+        es.close();
+        reject(new Error("cannot connect to the progress stream"));
+      }, 5000);
     });
   }
+
+  // Only one job (caption, index, refresh) runs at a time. Its buttons stay
+  // disabled until the job completes, so a second click cannot drop the
+  // running job's progress stream.
+  const jobButtons = ["start", "lib-index-btn", "lib-refresh"]
+    .map((id) => document.getElementById(id)).filter(Boolean);
+  function setJobRunning(on) { jobButtons.forEach((b) => { b.disabled = on; }); }
 
   // --- Batch caption ---
   let stream = null;
@@ -62,29 +82,41 @@
     logLine("started", "starting batch...");
     resetProgress();
 
-    if (stream) stream.close();
-    stream = await openStream((evt, es) => {
-      if (evt.status === "start") {
-        progressTotal = evt.total || 0;
-        progressDone = 0;
-        renderProgress();
-        return;
-      }
-      const label = "[" + evt.status + "] " + evt.path;
-      const extra = evt.status === "done" ? " -> " + evt.caption : evt.status === "error" ? ": " + evt.error : "";
-      logLine(evt.status, label + extra);
-      if (evt.status === "done" || evt.status === "error" || evt.status === "skipped") {
-        progressDone++;
-        renderProgress();
-      }
-      if (evt.status === "complete") {
-        if (progressTotal === 0) progressTotal = progressDone;
-        progressDone = progressTotal;
-        renderProgress();
-        logLine("done", "batch complete");
-        es.close();
-      }
-    });
+    setJobRunning(true);
+    try {
+      stream = await openStream((evt, es) => {
+        if (evt.status === "lost") {
+          logLine("error", "lost the progress stream; the batch may still run");
+          setJobRunning(false);
+          return;
+        }
+        if (evt.status === "start") {
+          progressTotal = evt.total || 0;
+          progressDone = 0;
+          renderProgress();
+          return;
+        }
+        const label = "[" + evt.status + "] " + evt.path;
+        const extra = evt.status === "done" ? " -> " + evt.caption : evt.status === "error" ? ": " + evt.error : "";
+        logLine(evt.status, label + extra);
+        if (evt.status === "done" || evt.status === "error" || evt.status === "skipped") {
+          progressDone++;
+          renderProgress();
+        }
+        if (evt.status === "complete") {
+          if (progressTotal === 0) progressTotal = progressDone;
+          progressDone = progressTotal;
+          renderProgress();
+          logLine("done", "batch complete");
+          es.close();
+          setJobRunning(false);
+        }
+      });
+    } catch (e) {
+      setJobRunning(false);
+      logLine("error", "failed to start: " + e.message);
+      return;
+    }
 
     try {
       const res = await fetch("/api/caption", {
@@ -94,11 +126,13 @@
       });
       if (!res.ok) {
         stream.close();
+        setJobRunning(false);
         logLine("error", "failed to start: " + (await res.text()));
         return;
       }
     } catch (e) {
       stream.close();
+      setJobRunning(false);
       logLine("error", "failed to start: " + e);
       return;
     }
@@ -405,18 +439,23 @@
       barPct.textContent = pct + "%";
     };
     bar.hidden = false; paint();
-    const es = await openStream((evt, es) => {
-      if (evt.status === "start") { total = evt.total || 0; done = 0; paint(); return; }
-      if (evt.status === "done" || evt.status === "error" || evt.status === "skipped") { done++; paint(); }
-      if (evt.status === "complete") { done = total; paint(); es.close(); libSearch(); if (map) loadGeo(); }
-    });
+    setJobRunning(true);
+    let es;
+    try {
+      es = await openStream((evt, es) => {
+        if (evt.status === "lost") { setJobRunning(false); libCount.textContent = "index: lost the progress stream"; return; }
+        if (evt.status === "start") { total = evt.total || 0; done = 0; paint(); return; }
+        if (evt.status === "done" || evt.status === "error" || evt.status === "skipped") { done++; paint(); }
+        if (evt.status === "complete") { done = total; paint(); es.close(); setJobRunning(false); libSearch(); if (map) loadGeo(); }
+      });
+    } catch (e) { setJobRunning(false); libCount.textContent = "index error: " + e.message; return; }
     try {
       const res = await fetch("/api/index", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ folder: folder, recurse: document.getElementById("lib-recurse").checked }),
       });
-      if (!res.ok) { es.close(); libCount.textContent = "index error: " + (await res.text()); return; }
-    } catch (e) { es.close(); libCount.textContent = "index error: " + e; return; }
+      if (!res.ok) { es.close(); setJobRunning(false); libCount.textContent = "index error: " + (await res.text()); return; }
+    } catch (e) { es.close(); setJobRunning(false); libCount.textContent = "index error: " + e; return; }
   });
 
   // Refresh: re-scan all indexed folders
@@ -433,15 +472,20 @@
       barPct.textContent = pct + "%";
     };
     bar.hidden = false; paint();
-    const es = await openStream((evt, es) => {
-      if (evt.status === "start") { total = evt.total || 0; done = 0; paint(); return; }
-      if (evt.status === "done" || evt.status === "error" || evt.status === "skipped") { done++; paint(); }
-      if (evt.status === "complete") { es.close(); libSearch(); if (map) loadGeo(); }
-    });
+    setJobRunning(true);
+    let es;
+    try {
+      es = await openStream((evt, es) => {
+        if (evt.status === "lost") { setJobRunning(false); libCount.textContent = "refresh: lost the progress stream"; return; }
+        if (evt.status === "start") { total = evt.total || 0; done = 0; paint(); return; }
+        if (evt.status === "done" || evt.status === "error" || evt.status === "skipped") { done++; paint(); }
+        if (evt.status === "complete") { es.close(); setJobRunning(false); libSearch(); if (map) loadGeo(); }
+      });
+    } catch (e) { setJobRunning(false); libCount.textContent = "refresh error: " + e.message; return; }
     try {
       const res = await fetch("/api/refresh", { method: "POST" });
-      if (!res.ok) { es.close(); libCount.textContent = "refresh error: " + (await res.text()); return; }
-    } catch (e) { es.close(); libCount.textContent = "refresh error: " + e; return; }
+      if (!res.ok) { es.close(); setJobRunning(false); libCount.textContent = "refresh error: " + (await res.text()); return; }
+    } catch (e) { es.close(); setJobRunning(false); libCount.textContent = "refresh error: " + e; return; }
   });
 
   // --- Dashboard ---
