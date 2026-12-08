@@ -42,17 +42,26 @@ func NewOllamaProvider(host, model string) *OllamaProvider {
 func (p *OllamaProvider) Name() string { return "ollama" }
 
 type ollamaGenerateRequest struct {
-	Model     string   `json:"model"`
-	Prompt    string   `json:"prompt"`
-	Images    []string `json:"images"`
-	Stream    bool     `json:"stream"`
-	KeepAlive string   `json:"keep_alive"` // keep model resident between batch images
+	Model     string         `json:"model"`
+	Prompt    string         `json:"prompt"`
+	Images    []string       `json:"images"`
+	Stream    bool           `json:"stream"`
+	KeepAlive string         `json:"keep_alive"` // keep model resident between batch images
+	Options   map[string]any `json:"options,omitempty"`
 }
 
 type ollamaGenerateResponse struct {
-	Response string `json:"response"`
-	Done     bool   `json:"done"`
+	Response   string `json:"response"`
+	Done       bool   `json:"done"`
+	DoneReason string `json:"done_reason"` // "length" when num_predict cut it off
 }
+
+// Token limits. Some models (llava) do not stop listing tags; without a limit
+// one image can run for many minutes.
+const (
+	captionMaxTokens = 500
+	tagsMaxTokens    = 200
+)
 
 // Caption sends the image (base64-encoded) and prompt to Ollama and parses the
 // response into a Caption and Keywords list.
@@ -68,14 +77,22 @@ func (p *OllamaProvider) Caption(ctx context.Context, r Request) (Result, error)
 	prompt := r.Prompt
 	if prompt == "" {
 		prompt = DefaultPrompt
+		if r.TagsOnly {
+			prompt = TagsPrompt
+		}
 	}
 
+	maxTokens := captionMaxTokens
+	if r.TagsOnly {
+		maxTokens = tagsMaxTokens
+	}
 	reqBody := ollamaGenerateRequest{
 		Model:     p.Model,
 		Prompt:    prompt,
 		Images:    []string{encoded},
 		Stream:    false,
 		KeepAlive: "15m",
+		Options:   map[string]any{"num_predict": maxTokens},
 	}
 	buf, err := json.Marshal(reqBody)
 	if err != nil {
@@ -108,7 +125,17 @@ func (p *OllamaProvider) Caption(ctx context.Context, r Request) (Result, error)
 		return res, fmt.Errorf("parsing Ollama response: %w", err)
 	}
 
-	return ParseOllamaText(genResp.Response), nil
+	text := genResp.Response
+	if genResp.DoneReason == "length" {
+		// Cut off mid-list: drop the last, maybe partial, tag.
+		if i := strings.LastIndexAny(text, ",\n"); i > 0 {
+			text = text[:i]
+		}
+	}
+	if r.TagsOnly {
+		return Result{Keywords: ParseTags(text)}, nil
+	}
+	return ParseOllamaText(text), nil
 }
 
 // maxImageEdge caps the longest edge sent to vision models. They downscale
@@ -141,17 +168,6 @@ func ParseOllamaText(text string) Result {
 	if idx == -1 {
 		return Result{Caption: text}
 	}
-	caption := strings.TrimSpace(text[:idx])
-	kwPart := strings.TrimSpace(text[idx+len("keywords:"):])
-	kwPart = strings.ReplaceAll(kwPart, "\n", ",")
-	rawKw := strings.Split(kwPart, ",")
-	keywords := make([]string, 0, len(rawKw))
-	for _, k := range rawKw {
-		k = strings.TrimSpace(k)
-		k = strings.Trim(k, ".")
-		if k != "" {
-			keywords = append(keywords, k)
-		}
-	}
-	return Result{Caption: caption, Keywords: keywords}
+	caption := strings.TrimRight(text[:idx], " \t\r\n*#")
+	return Result{Caption: caption, Keywords: ParseTags(text[idx:])}
 }

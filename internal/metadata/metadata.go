@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 // Meta holds the metadata fields ImageArc manages.
@@ -25,6 +27,13 @@ type Meta struct {
 	Lat      *float64       // GPS latitude (decimal), nil if absent
 	Lon      *float64       // GPS longitude (decimal), nil if absent
 	Raw      map[string]any // extra/raw exiftool fields, populated on Read
+
+	// AITagger names who wrote AITags, e.g. "ollama/llava"; empty if ImageArc
+	// never tagged the file. Write stores AITagger and AITags only when
+	// AITagger is set. They live in the private XMP-imagearc namespace, so
+	// other apps do not show them as keywords.
+	AITagger string
+	AITags   []string // the keywords ImageArc added, so a re-tag can replace them
 }
 
 // rawExtensions lists file extensions that require an .xmp sidecar instead of
@@ -87,7 +96,10 @@ func Read(path string) (Meta, error) {
 	args := append([]string{"-j", "-n",
 		"-DateTimeOriginal", "-Composite:GPSLatitude", "-Composite:GPSLongitude",
 		"-IPTC:All", "-XMP:All"}, files...)
-	cmd := exec.Command("exiftool", args...)
+	cmd, err := exiftoolCmd(args...)
+	if err != nil {
+		return Meta{}, err
+	}
 	var out, stderr bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &stderr
@@ -123,6 +135,9 @@ func Read(path string) (Meta, error) {
 		if hasAny(r, "Keywords", "Subject") {
 			m.Keywords = sc.Keywords
 		}
+		if sc.AITagger != "" {
+			m.AITagger, m.AITags = sc.AITagger, sc.AITags
+		}
 		if sc.Lat != nil && sc.Lon != nil {
 			m.Lat, m.Lon = sc.Lat, sc.Lon
 		}
@@ -135,10 +150,13 @@ func fromMap(raw map[string]any) Meta {
 	var m Meta
 	m.Raw = raw
 	m.Caption = firstString(raw, "Caption-Abstract", "Description")
-	m.Keywords = toStringSlice(firstVal(raw, "Keywords", "Subject"))
+	// IPTC Keywords and XMP Subject can differ when other apps wrote only one.
+	m.Keywords = MergeKeywords(toStringSlice(raw["Keywords"]), toStringSlice(raw["Subject"]))
 	m.Byline = firstString(raw, "By-line", "Creator")
 	m.Location = firstString(raw, "Sub-location", "Location")
 	m.Headline = firstString(raw, "Headline")
+	m.AITagger = firstString(raw, "ImageArcTagger")
+	m.AITags = toStringSlice(raw["ImageArcTags"])
 	m.Date = normalizeDate(firstString(raw, "DateTimeOriginal", "DateCreated", "CreateDate"))
 	if lat, ok := firstFloat(raw, "GPSLatitude"); ok {
 		m.Lat = &lat
@@ -147,6 +165,39 @@ func fromMap(raw map[string]any) Meta {
 		m.Lon = &lon
 	}
 	return m
+}
+
+// MergeKeywords returns old followed by the keywords of add that old lacks.
+// Matching ignores case; empty keywords are dropped.
+func MergeKeywords(old, add []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, list := range [][]string{old, add} {
+		for _, k := range list {
+			k = strings.TrimSpace(k)
+			if k == "" || seen[strings.ToLower(k)] {
+				continue
+			}
+			seen[strings.ToLower(k)] = true
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// RemoveKeywords returns list without the keywords in drop. Matching ignores case.
+func RemoveKeywords(list, drop []string) []string {
+	skip := map[string]bool{}
+	for _, k := range drop {
+		skip[strings.ToLower(strings.TrimSpace(k))] = true
+	}
+	var out []string
+	for _, k := range list {
+		if !skip[strings.ToLower(strings.TrimSpace(k))] {
+			out = append(out, k)
+		}
+	}
+	return out
 }
 
 func firstNonEmpty(a, b string) string {
@@ -289,6 +340,16 @@ func buildWriteArgs(targetPath string, m Meta, overwriteOriginal, clear bool) []
 	if m.Date != "" {
 		set("DateCreated", "", m.Date)
 	}
+	if m.AITagger != "" {
+		args = append(args, "-XMP-imagearc:ImageArcTagger="+m.AITagger,
+			"-XMP-imagearc:ImageArcDate="+time.Now().Format(time.RFC3339))
+		if len(m.AITags) == 0 {
+			args = append(args, "-XMP-imagearc:ImageArcTags=")
+		}
+		for _, t := range m.AITags {
+			args = append(args, "-XMP-imagearc:ImageArcTags="+t)
+		}
+	}
 	if overwriteOriginal {
 		args = append(args, "-overwrite_original")
 	}
@@ -313,7 +374,10 @@ func write(path string, m Meta, clear bool) error {
 		sidecar := SidecarPath(path)
 		// Create the sidecar from scratch if it doesn't exist yet.
 		if _, err := os.Stat(sidecar); os.IsNotExist(err) {
-			create := exec.Command("exiftool", "-o", sidecar, path)
+			create, err := exiftoolCmd("-o", sidecar, path)
+			if err != nil {
+				return err
+			}
 			var stderr bytes.Buffer
 			create.Stderr = &stderr
 			if err := create.Run(); err != nil {
@@ -326,11 +390,63 @@ func write(path string, m Meta, clear bool) error {
 }
 
 func runExifTool(args []string) error {
-	cmd := exec.Command("exiftool", args...)
+	cmd, err := exiftoolCmd(args...)
+	if err != nil {
+		return err
+	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("exiftool write failed: %w: %s", err, stderr.String())
 	}
 	return nil
+}
+
+// exiftoolConfig defines the private XMP-imagearc namespace. It holds which
+// keywords ImageArc added, so a re-tag replaces them and keeps the user's own.
+// Other apps ignore it; keywords for search stay in IPTC Keywords and XMP
+// dc:subject.
+const exiftoolConfig = `%Image::ExifTool::UserDefined = (
+    'Image::ExifTool::XMP::Main' => {
+        imagearc => { SubDirectory => { TagTable => 'Image::ExifTool::UserDefined::imagearc' } },
+    },
+);
+%Image::ExifTool::UserDefined::imagearc = (
+    GROUPS    => { 0 => 'XMP', 1 => 'XMP-imagearc', 2 => 'Image' },
+    NAMESPACE => { 'imagearc' => 'https://github.com/robouden/imagearc/ns/1.0/' },
+    WRITABLE  => 'string',
+    tagger => { Name => 'ImageArcTagger' },
+    date   => { Name => 'ImageArcDate' },
+    tags   => { Name => 'ImageArcTags', List => 'Bag' },
+);
+1;
+`
+
+var (
+	configOnce sync.Once
+	configPath string
+	configErr  error
+)
+
+// exiftoolCmd returns an exiftool command that knows the XMP-imagearc tags.
+func exiftoolCmd(args ...string) (*exec.Cmd, error) {
+	configOnce.Do(func() {
+		dir, err := os.UserCacheDir()
+		if err != nil {
+			dir = os.TempDir()
+		}
+		dir = filepath.Join(dir, "imagearc")
+		if configErr = os.MkdirAll(dir, 0o755); configErr != nil {
+			return
+		}
+		configPath = filepath.Join(dir, "exiftool.config")
+		if b, err := os.ReadFile(configPath); err == nil && string(b) == exiftoolConfig {
+			return
+		}
+		configErr = os.WriteFile(configPath, []byte(exiftoolConfig), 0o644)
+	})
+	if configErr != nil {
+		return nil, fmt.Errorf("writing exiftool config: %w", configErr)
+	}
+	return exec.Command("exiftool", append([]string{"-config", configPath}, args...)...), nil
 }

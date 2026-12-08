@@ -4,6 +4,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -84,6 +85,18 @@ func Walk(root string, recurse bool) ([]string, error) {
 	return files, nil
 }
 
+// ErrSkip, returned (or wrapped) by a ProcessFunc, reports the file as
+// skipped, not failed. Use Skip to give the reason.
+var ErrSkip = errors.New("skipped")
+
+type skipError string
+
+func (e skipError) Error() string        { return string(e) }
+func (e skipError) Is(target error) bool { return target == ErrSkip }
+
+// Skip returns an error that makes Run report the file as skipped for reason.
+func Skip(reason string) error { return skipError(reason) }
+
 // ProcessFunc processes a single file and returns the caption text (for reporting).
 type ProcessFunc func(ctx context.Context, path string) (caption string, err error)
 
@@ -116,6 +129,10 @@ func Run(ctx context.Context, root string, recurse bool, workers int, fn Process
 				}
 				events <- Event{Path: p, Status: StatusStarted}
 				caption, err := fn(ctx, p)
+				if errors.Is(err, ErrSkip) {
+					events <- Event{Path: p, Status: StatusSkipped, Err: err}
+					continue
+				}
 				if err != nil {
 					events <- Event{Path: p, Status: StatusError, Err: err}
 					continue

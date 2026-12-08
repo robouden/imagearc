@@ -73,6 +73,8 @@
       model: document.getElementById("model").value,
       recurse: document.getElementById("recurse").checked,
       dryRun: document.getElementById("dryrun").checked,
+      tagsOnly: document.getElementById("tagsonly").checked,
+      skipTagged: document.getElementById("skiptagged").checked,
     };
     if (!body.folder) {
       logLine("error", "enter a folder path first");
@@ -97,7 +99,7 @@
           return;
         }
         const label = "[" + evt.status + "] " + evt.path;
-        const extra = evt.status === "done" ? " -> " + evt.caption : evt.status === "error" ? ": " + evt.error : "";
+        const extra = evt.status === "done" ? " -> " + (evt.caption || "").split("\n").join(" | ") : (evt.status === "error" || evt.status === "skipped") && evt.error ? ": " + evt.error : "";
         logLine(evt.status, label + extra);
         if (evt.status === "done" || evt.status === "error" || evt.status === "skipped") {
           progressDone++;

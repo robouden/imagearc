@@ -36,7 +36,8 @@ type Photo struct {
 // v2: added EXIF DateTimeOriginal + GPS lat/lon.
 // v3: offline reverse-geocoded "City, Country" location from GPS.
 // v4: RAW .xmp sidecars read; numeric captions/keywords kept.
-const ReaderVersion = 4
+// v5: keywords from both IPTC Keywords and XMP dc:subject.
+const ReaderVersion = 5
 
 // Store wraps the SQLite database.
 type Store struct{ db *sql.DB }
@@ -247,7 +248,7 @@ func boolToInt(b bool) int {
 // Query holds search parameters.
 type Query struct {
 	Text     string // FTS full-text query
-	Keyword  string // exact-ish keyword filter (LIKE)
+	Keyword  string // whole-tag filter; "car, red" needs both tags
 	Location string
 	Byline   string
 	Limit    int
@@ -275,6 +276,11 @@ func ftsExpr(text string) string {
 	return strings.Join(terms, " ")
 }
 
+// likeEscape escapes LIKE wildcards so they match literally.
+func likeEscape(s string) string {
+	return strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(s)
+}
+
 // Search returns matching photos and the total match count (ignoring limit/offset).
 func (s *Store) Search(q Query) ([]Photo, int, error) {
 	var where []string
@@ -283,9 +289,14 @@ func (s *Store) Search(q Query) ([]Photo, int, error) {
 		where = append(where, "p.id IN (SELECT rowid FROM photos_fts WHERE photos_fts MATCH ?)")
 		args = append(args, expr)
 	}
-	if q.Keyword != "" {
-		where = append(where, "p.keywords LIKE ?")
-		args = append(args, "%"+q.Keyword+"%")
+	for _, kw := range strings.Split(q.Keyword, ",") {
+		if kw = strings.TrimSpace(kw); kw == "" {
+			continue
+		}
+		// Match a whole tag in the ", "-joined list: "car" finds "car" but
+		// not "carpet" or "sports car". LIKE ignores ASCII case.
+		where = append(where, `(',' || REPLACE(p.keywords, ', ', ',') || ',') LIKE ? ESCAPE '\'`)
+		args = append(args, "%,"+likeEscape(kw)+",%")
 	}
 	if q.Location != "" {
 		where = append(where, "p.location LIKE ?")

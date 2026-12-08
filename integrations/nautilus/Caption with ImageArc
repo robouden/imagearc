@@ -10,6 +10,8 @@
 #
 # Optional overrides (else ImageArc uses ~/.config/imagearc/config.json):
 #   IMAGEARC_MODEL=qwen3-vl  IMAGEARC_PROVIDER=ollama  IMAGEARC_BIN=/path/to/imagearc
+#   IMAGEARC_TAGS_ONLY=1  (write only search tags, no caption)
+#   IMAGEARC_SKIP_TAGGED=1  (skip files ImageArc already tagged)
 set -u
 
 MODEL="${IMAGEARC_MODEL:-}"
@@ -36,6 +38,8 @@ fi
 args=()
 [ -n "$MODEL" ]    && args+=(--model "$MODEL")
 [ -n "$PROVIDER" ] && args+=(--provider "$PROVIDER")
+[ "${IMAGEARC_TAGS_ONLY:-0}" = 1 ] && args+=(--tags-only)
+[ "${IMAGEARC_SKIP_TAGGED:-0}" = 1 ] && args+=(--skip-tagged)
 
 # Build a self-contained runner with the selection + args baked in (safely
 # quoted), so we don't fight terminal argument/quoting rules.

@@ -63,3 +63,20 @@ func TestPathsUnderUnicode(t *testing.T) {
 		t.Error("DeleteTree wrong for non-ASCII root")
 	}
 }
+
+func TestSearchKeywordWholeTag(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "x.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	s.Upsert(Photo{Path: "/1.jpg", Keywords: "car, red, road"})
+	s.Upsert(Photo{Path: "/2.jpg", Keywords: "carpet, sports car"})
+	s.Upsert(Photo{Path: "/3.jpg", Keywords: "Car"})
+	s.Upsert(Photo{Path: "/4.jpg", Keywords: "a_b"})
+	for q, want := range map[string]int{"car": 2, "CAR": 2, "car, red": 1, "sports car": 1, "carpet": 1, "ca": 0, "a%b": 0, "a_b": 1, "x_y": 0} {
+		if _, n, err := s.Search(Query{Keyword: q}); err != nil || n != want {
+			t.Errorf("%q: got %d (%v), want %d", q, n, err, want)
+		}
+	}
+}

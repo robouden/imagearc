@@ -27,6 +27,8 @@ Override the model/provider per your setup (otherwise the defaults in
 
 ```sh
 IMAGEARC_MODEL=qwen3-vl IMAGEARC_PROVIDER=ollama  # e.g. in the script or your env
+IMAGEARC_TAGS_ONLY=1                               # tags only, no caption
+IMAGEARC_SKIP_TAGGED=1                             # skip files already tagged
 ```
 
 ## Seeing the tags in Shotwell

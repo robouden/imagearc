@@ -138,3 +138,50 @@ func TestModTimeSidecar(t *testing.T) {
 		t.Errorf("removing the sidecar did not restore the stamp")
 	}
 }
+
+func TestMergeKeywords(t *testing.T) {
+	got := MergeKeywords([]string{"Family", "car"}, []string{"CAR", "red", "", "family", "road"})
+	want := []string{"Family", "car", "red", "road"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestFromMapKeywordsUnion(t *testing.T) {
+	m := fromMap(map[string]any{"Keywords": []any{"car", "red"}, "Subject": []any{"Car", "xnview"}})
+	if strings.Join(m.Keywords, ",") != "car,red,xnview" {
+		t.Errorf("got %v", m.Keywords)
+	}
+}
+
+func TestRemoveKeywords(t *testing.T) {
+	got := RemoveKeywords([]string{"Family", "car", "red"}, []string{"CAR", "blue"})
+	if strings.Join(got, ",") != "Family,red" {
+		t.Errorf("got %v", got)
+	}
+}
+
+func TestBuildWriteArgsAITags(t *testing.T) {
+	args := strings.Join(buildWriteArgs("/p/a.jpg", Meta{Keywords: []string{"car"}, AITagger: "ollama/llava", AITags: []string{"car"}}, true, false), "\n")
+	for _, want := range []string{"-XMP-imagearc:ImageArcTagger=ollama/llava", "-XMP-imagearc:ImageArcTags=car", "-XMP-imagearc:ImageArcDate="} {
+		if !strings.Contains(args, want) {
+			t.Errorf("missing %q in %s", want, args)
+		}
+	}
+	// No tags of our own left: clear the old list.
+	args = strings.Join(buildWriteArgs("/p/a.jpg", Meta{AITagger: "x"}, true, false), "\n")
+	if !strings.Contains(args, "-XMP-imagearc:ImageArcTags=\n") {
+		t.Errorf("list not cleared: %s", args)
+	}
+	// Not tagging (editor save): leave our fields alone.
+	if args := strings.Join(buildWriteArgs("/p/a.jpg", Meta{Caption: "c"}, true, true), "\n"); strings.Contains(args, "imagearc") {
+		t.Errorf("touched XMP-imagearc: %s", args)
+	}
+}
+
+func TestFromMapAITags(t *testing.T) {
+	m := fromMap(map[string]any{"ImageArcTagger": "ollama/llava", "ImageArcTags": []any{"car", "red"}})
+	if m.AITagger != "ollama/llava" || strings.Join(m.AITags, ",") != "car,red" {
+		t.Errorf("got %q %v", m.AITagger, m.AITags)
+	}
+}

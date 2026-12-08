@@ -301,11 +301,13 @@ func (s *server) handleModels(w http.ResponseWriter, r *http.Request) {
 }
 
 type captionRequest struct {
-	Folder   string `json:"folder"`
-	Provider string `json:"provider"`
-	Model    string `json:"model"`
-	Recurse  bool   `json:"recurse"`
-	DryRun   bool   `json:"dryRun"`
+	Folder     string `json:"folder"`
+	Provider   string `json:"provider"`
+	Model      string `json:"model"`
+	Recurse    bool   `json:"recurse"`
+	DryRun     bool   `json:"dryRun"`
+	TagsOnly   bool   `json:"tagsOnly"`
+	SkipTagged bool   `json:"skipTagged"`
 }
 
 func (s *server) handleCaption(w http.ResponseWriter, r *http.Request) {
@@ -332,7 +334,7 @@ func (s *server) handleCaption(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Folder = folder
-	if !req.DryRun {
+	if !req.DryRun || req.SkipTagged {
 		if err := metadata.CheckExifTool(); err != nil {
 			http.Error(w, err.Error(), http.StatusFailedDependency)
 			return
@@ -355,20 +357,15 @@ func (s *server) handleCaption(w http.ResponseWriter, r *http.Request) {
 		if files, err := pipeline.Walk(req.Folder, req.Recurse); err == nil {
 			s.bcast.publish(streamEvent{Status: "start", Total: len(files)})
 		}
+		o := captionOpts{Tagger: cap.Name() + "/" + req.Model, TagsOnly: req.TagsOnly, DryRun: req.DryRun, SkipTagged: req.SkipTagged}
 		process := func(ctx context.Context, path string) (string, error) {
-			res, err := cap.Caption(ctx, captioner.Request{ImagePath: path})
-			if err != nil {
-				return "", err
-			}
-			if !req.DryRun {
-				if err := metadata.Write(path, metadata.Meta{Caption: res.Caption, Keywords: res.Keywords}); err != nil {
-					return "", err
-				}
+			out, err := captionOne(ctx, cap, path, o)
+			if err == nil && !req.DryRun {
 				// Re-read the file so the index gets the full record (caption +
 				// existing EXIF date/GPS), not just the caption we just wrote.
 				s.indexOne(path)
 			}
-			return res.Caption, nil
+			return out, err
 		}
 		workers := cfg.Workers
 		if req.Provider == "ollama" && workers == 0 {
