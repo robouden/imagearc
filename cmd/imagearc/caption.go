@@ -132,8 +132,9 @@ func newCaptionCmd() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&provider, "provider", "ollama", "captioning provider: ollama, anthropic, openai, gemini, openai-compatible")
-	cmd.Flags().StringVar(&model, "model", "llava", "model name (e.g. llava, qwen2.5vl, qwen3-vl)")
+	// Empty defaults so config.json's defaultProvider/defaultModel apply.
+	cmd.Flags().StringVar(&provider, "provider", "", "captioning provider: ollama, anthropic, openai, gemini, openai-compatible (default from config, else ollama)")
+	cmd.Flags().StringVar(&model, "model", "", "model name, e.g. llava, qwen2.5vl, qwen3-vl (default from config, else llava)")
 	cmd.Flags().BoolVar(&recurse, "recurse", false, "recurse into subdirectories")
 	cmd.Flags().StringVar(&templatePath, "template", "", "path to a client template JSON file")
 	cmd.Flags().IntVar(&workers, "workers", 0, "number of parallel workers (default NumCPU)")

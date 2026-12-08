@@ -68,8 +68,8 @@ func Lookup(lat, lon float64) string {
 	bestD := math.MaxFloat64
 	for i := range cities {
 		dLat := cities[i].lat - lat
-		dLon := (cities[i].lon - lon) * cosLat
-		d := dLat*dLat + dLon*dLon // squared equirectangular distance; fine for nearest
+		dLon := math.Remainder(cities[i].lon-lon, 360) * cosLat // wrap across the date line
+		d := dLat*dLat + dLon*dLon                              // squared equirectangular distance; fine for nearest
 		if d < bestD {
 			bestD = d
 			best = i

@@ -4,11 +4,15 @@ package store
 
 import (
 	"database/sql"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 )
@@ -24,13 +28,15 @@ type Photo struct {
 	Date     string   `json:"date"`
 	Lat      *float64 `json:"lat,omitempty"`
 	Lon      *float64 `json:"lon,omitempty"`
+	MTime    int64    `json:"-"` // file mtime; 0 means stat Path
 }
 
 // ReaderVersion is bumped whenever metadata extraction changes, so existing
 // rows are re-read on the next scan even if their mtime is unchanged.
 // v2: added EXIF DateTimeOriginal + GPS lat/lon.
 // v3: offline reverse-geocoded "City, Country" location from GPS.
-const ReaderVersion = 3
+// v4: RAW .xmp sidecars read; numeric captions/keywords kept.
+const ReaderVersion = 4
 
 // Store wraps the SQLite database.
 type Store struct{ db *sql.DB }
@@ -105,9 +111,11 @@ END;`)
 
 // Upsert inserts or updates a photo by path.
 func (s *Store) Upsert(p Photo) error {
-	mtime := int64(0)
-	if fi, err := os.Stat(p.Path); err == nil {
-		mtime = fi.ModTime().Unix()
+	mtime := p.MTime
+	if mtime == 0 {
+		if fi, err := os.Stat(p.Path); err == nil {
+			mtime = fi.ModTime().Unix()
+		}
 	}
 	if p.Filename == "" {
 		p.Filename = filepath.Base(p.Path)
@@ -137,22 +145,56 @@ func (s *Store) IsFresh(path string, mtime int64) bool {
 	return mt == mtime && ver == ReaderVersion
 }
 
-// PathsUnder returns all indexed paths equal to root or beneath it.
-func (s *Store) PathsUnder(root string) ([]string, error) {
-	rows, err := s.db.Query("SELECT path FROM photos WHERE path = ? OR path LIKE ?", root, root+"/%")
+// dirPrefix returns root with exactly one trailing separator.
+func dirPrefix(root string) string {
+	sep := string(filepath.Separator)
+	return strings.TrimRight(root, sep) + sep
+}
+
+// underClause matches path equal to root or beneath it. It compares a prefix
+// exactly; LIKE would treat "_" and "%" in folder names as wildcards and
+// ignore letter case, matching sibling folders.
+const underClause = "(path = ? OR substr(path, 1, ?) = ?)"
+
+func underArgs(root string) []any {
+	pre := dirPrefix(root)
+	// SQLite substr counts characters, not bytes ("/p/café/").
+	return []any{root, utf8.RuneCountInString(pre), pre}
+}
+
+// PathsUnder returns indexed paths equal to root or beneath it. Without
+// recurse, only root itself and its direct children are returned.
+func (s *Store) PathsUnder(root string, recurse bool) ([]string, error) {
+	rows, err := s.db.Query("SELECT path FROM photos WHERE "+underClause, underArgs(root)...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	pre := dirPrefix(root)
 	var out []string
 	for rows.Next() {
 		var p string
 		if err := rows.Scan(&p); err != nil {
 			return nil, err
 		}
+		if !recurse && p != root && strings.ContainsRune(p[len(pre):], filepath.Separator) {
+			continue
+		}
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+// DeleteTree removes path and every indexed photo beneath it.
+func (s *Store) DeleteTree(path string) error {
+	_, err := s.db.Exec("DELETE FROM photos WHERE "+underClause, underArgs(path)...)
+	return err
+}
+
+// Has reports whether path is in the index.
+func (s *Store) Has(path string) bool {
+	var one int
+	return s.db.QueryRow("SELECT 1 FROM photos WHERE path = ?", path).Scan(&one) == nil
 }
 
 // Delete removes a photo from the index by path.
@@ -212,11 +254,20 @@ type Query struct {
 	Offset   int
 }
 
-// ftsExpr turns free text into a safe FTS5 prefix-AND expression.
+// ErrBadQuery marks a search the FTS engine could not parse.
+var ErrBadQuery = errors.New("invalid search query")
+
+// ftsExpr turns free text into a safe FTS5 prefix-AND expression. Quotes and
+// control characters (e.g. NUL, which ends the FTS string) are removed.
 func ftsExpr(text string) string {
+	text = strings.Map(func(r rune) rune {
+		if r == '"' || unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, text)
 	var terms []string
 	for _, t := range strings.Fields(text) {
-		t = strings.ReplaceAll(t, `"`, "")
 		if t != "" {
 			terms = append(terms, `"`+t+`"*`)
 		}
@@ -251,6 +302,9 @@ func (s *Store) Search(q Query) ([]Photo, int, error) {
 
 	var total int
 	if err := s.db.QueryRow("SELECT COUNT(*) FROM photos p "+clause, args...).Scan(&total); err != nil {
+		if strings.TrimSpace(q.Text) != "" {
+			return nil, 0, fmt.Errorf("%w: %v", ErrBadQuery, err)
+		}
 		return nil, 0, err
 	}
 
