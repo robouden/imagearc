@@ -28,6 +28,21 @@
     logEl.scrollTop = logEl.scrollHeight;
   }
 
+  // openStream connects to /api/stream and resolves once connected, so a job
+  // started afterwards cannot publish its first events before we listen.
+  function openStream(onEvent) {
+    return new Promise((resolve) => {
+      const es = new EventSource("/api/stream");
+      es.onmessage = (ev) => {
+        let evt;
+        try { evt = JSON.parse(ev.data); } catch (e) { return; } // ignore malformed frames
+        onEvent(evt, es);
+      };
+      es.onopen = () => resolve(es);
+      setTimeout(() => resolve(es), 3000); // go on even if open is slow
+    });
+  }
+
   // --- Batch caption ---
   let stream = null;
 
@@ -47,6 +62,30 @@
     logLine("started", "starting batch...");
     resetProgress();
 
+    if (stream) stream.close();
+    stream = await openStream((evt, es) => {
+      if (evt.status === "start") {
+        progressTotal = evt.total || 0;
+        progressDone = 0;
+        renderProgress();
+        return;
+      }
+      const label = "[" + evt.status + "] " + evt.path;
+      const extra = evt.status === "done" ? " -> " + evt.caption : evt.status === "error" ? ": " + evt.error : "";
+      logLine(evt.status, label + extra);
+      if (evt.status === "done" || evt.status === "error" || evt.status === "skipped") {
+        progressDone++;
+        renderProgress();
+      }
+      if (evt.status === "complete") {
+        if (progressTotal === 0) progressTotal = progressDone;
+        progressDone = progressTotal;
+        renderProgress();
+        logLine("done", "batch complete");
+        es.close();
+      }
+    });
+
     try {
       const res = await fetch("/api/caption", {
         method: "POST",
@@ -54,46 +93,15 @@
         body: JSON.stringify(body),
       });
       if (!res.ok) {
+        stream.close();
         logLine("error", "failed to start: " + (await res.text()));
         return;
       }
     } catch (e) {
+      stream.close();
       logLine("error", "failed to start: " + e);
       return;
     }
-
-    if (stream) stream.close();
-    stream = new EventSource("/api/stream");
-    stream.onmessage = (ev) => {
-      try {
-        const evt = JSON.parse(ev.data);
-        if (evt.status === "start") {
-          progressTotal = evt.total || 0;
-          progressDone = 0;
-          renderProgress();
-          return;
-        }
-        const label = "[" + evt.status + "] " + evt.path;
-        const extra = evt.status === "done" ? " -> " + evt.caption : evt.status === "error" ? ": " + evt.error : "";
-        logLine(evt.status, label + extra);
-        if (evt.status === "done" || evt.status === "error" || evt.status === "skipped") {
-          progressDone++;
-          renderProgress();
-        }
-        if (evt.status === "complete") {
-          if (progressTotal === 0) progressTotal = progressDone;
-          progressDone = progressTotal;
-          renderProgress();
-          logLine("done", "batch complete");
-          stream.close();
-        }
-      } catch (e) {
-        // ignore malformed frames
-      }
-    };
-    stream.onerror = () => {
-      // connection closed by server when batch is done, or dropped; nothing to retry.
-    };
   });
 
   // --- Metadata editor ---
@@ -397,22 +405,18 @@
       barPct.textContent = pct + "%";
     };
     bar.hidden = false; paint();
+    const es = await openStream((evt, es) => {
+      if (evt.status === "start") { total = evt.total || 0; done = 0; paint(); return; }
+      if (evt.status === "done" || evt.status === "error" || evt.status === "skipped") { done++; paint(); }
+      if (evt.status === "complete") { done = total; paint(); es.close(); libSearch(); if (map) loadGeo(); }
+    });
     try {
       const res = await fetch("/api/index", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ folder: folder, recurse: document.getElementById("lib-recurse").checked }),
       });
-      if (!res.ok) { libCount.textContent = "index error: " + (await res.text()); return; }
-    } catch (e) { libCount.textContent = "index error: " + e; return; }
-    const es = new EventSource("/api/stream");
-    es.onmessage = (ev) => {
-      try {
-        const evt = JSON.parse(ev.data);
-        if (evt.status === "start") { total = evt.total || 0; done = 0; paint(); return; }
-        if (evt.status === "done" || evt.status === "error") { done++; paint(); }
-        if (evt.status === "complete") { done = total; paint(); es.close(); libSearch(); if (map) loadGeo(); }
-      } catch (e) {}
-    };
+      if (!res.ok) { es.close(); libCount.textContent = "index error: " + (await res.text()); return; }
+    } catch (e) { es.close(); libCount.textContent = "index error: " + e; return; }
   });
 
   // Refresh: re-scan all indexed folders
@@ -429,19 +433,15 @@
       barPct.textContent = pct + "%";
     };
     bar.hidden = false; paint();
+    const es = await openStream((evt, es) => {
+      if (evt.status === "start") { total = evt.total || 0; done = 0; paint(); return; }
+      if (evt.status === "done" || evt.status === "error" || evt.status === "skipped") { done++; paint(); }
+      if (evt.status === "complete") { es.close(); libSearch(); if (map) loadGeo(); }
+    });
     try {
       const res = await fetch("/api/refresh", { method: "POST" });
-      if (!res.ok) { libCount.textContent = "refresh error: " + (await res.text()); return; }
-    } catch (e) { libCount.textContent = "refresh error: " + e; return; }
-    const es = new EventSource("/api/stream");
-    es.onmessage = (ev) => {
-      try {
-        const evt = JSON.parse(ev.data);
-        if (evt.status === "start") { total = evt.total || 0; done = 0; paint(); return; }
-        if (evt.status === "done" || evt.status === "error" || evt.status === "skipped") { done++; paint(); }
-        if (evt.status === "complete") { es.close(); libSearch(); if (map) loadGeo(); }
-      } catch (e) {}
-    };
+      if (!res.ok) { es.close(); libCount.textContent = "refresh error: " + (await res.text()); return; }
+    } catch (e) { es.close(); libCount.textContent = "refresh error: " + e; return; }
   });
 
   // --- Dashboard ---

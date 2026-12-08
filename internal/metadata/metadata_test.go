@@ -30,7 +30,7 @@ func TestBuildWriteArgsJPEG(t *testing.T) {
 		Headline: "Barn Story",
 		Date:     "2024:05:01",
 	}
-	args := buildWriteArgs("/photos/img1.jpg", m, true)
+	args := buildWriteArgs("/photos/img1.jpg", m, true, false)
 	joined := strings.Join(args, " ")
 
 	wantSubstrings := []string{
@@ -60,7 +60,7 @@ func TestBuildWriteArgsJPEG(t *testing.T) {
 
 func TestBuildWriteArgsSidecarNoOverwrite(t *testing.T) {
 	m := Meta{Caption: "test caption"}
-	args := buildWriteArgs("/photos/img1.cr2.xmp", m, false)
+	args := buildWriteArgs("/photos/img1.cr2.xmp", m, false, false)
 	for _, a := range args {
 		if a == "-overwrite_original" {
 			t.Errorf("did not expect -overwrite_original when overwriteOriginal=false, got %v", args)
@@ -68,5 +68,33 @@ func TestBuildWriteArgsSidecarNoOverwrite(t *testing.T) {
 	}
 	if args[len(args)-1] != "/photos/img1.cr2.xmp" {
 		t.Errorf("expected sidecar path as last arg, got %v", args)
+	}
+}
+
+func TestBuildWriteArgsSidecarXMPOnly(t *testing.T) {
+	args := buildWriteArgs("/p/a.cr2.xmp", Meta{Caption: "c", Keywords: []string{"k"}}, true, false)
+	for _, a := range args {
+		if strings.HasPrefix(a, "-IPTC:") {
+			t.Errorf("IPTC arg for sidecar: %v", args)
+		}
+	}
+}
+
+func TestBuildWriteArgsClear(t *testing.T) {
+	joined := strings.Join(buildWriteArgs("/p/a.jpg", Meta{}, true, true), " ")
+	for _, want := range []string{"-IPTC:Caption-Abstract= ", "-XMP-dc:Subject= ", "-IPTC:By-line= ", "-XMP-iptcCore:Location= ", "-IPTC:CodedCharacterSet=UTF8"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing %q in %s", want, joined)
+		}
+	}
+	if strings.Contains(strings.Join(buildWriteArgs("/p/a.jpg", Meta{}, true, false), " "), "Caption") {
+		t.Error("non-clear write touched empty caption")
+	}
+}
+
+func TestNumericValues(t *testing.T) {
+	m := fromMap(map[string]any{"Caption-Abstract": float64(1984), "Keywords": []any{"cat", float64(2024)}})
+	if m.Caption != "1984" || len(m.Keywords) != 2 || m.Keywords[1] != "2024" {
+		t.Errorf("got %q %v", m.Caption, m.Keywords)
 	}
 }

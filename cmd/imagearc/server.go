@@ -3,14 +3,17 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/robouden/imagearc/internal/captioner"
 	"github.com/robouden/imagearc/internal/catalog"
@@ -40,8 +43,15 @@ func newBroadcaster() *broadcaster {
 	return &broadcaster{subs: make(map[chan streamEvent]struct{})}
 }
 
+// subBuffer is each SSE client's queue. publish waits up to subTimeout for room;
+// a client still full after that is disconnected (EventSource reconnects).
+const (
+	subBuffer  = 1024
+	subTimeout = 2 * time.Second
+)
+
 func (b *broadcaster) subscribe() chan streamEvent {
-	ch := make(chan streamEvent, 64)
+	ch := make(chan streamEvent, subBuffer)
 	b.mu.Lock()
 	b.subs[ch] = struct{}{}
 	b.mu.Unlock()
@@ -50,25 +60,124 @@ func (b *broadcaster) subscribe() chan streamEvent {
 
 func (b *broadcaster) unsubscribe(ch chan streamEvent) {
 	b.mu.Lock()
-	delete(b.subs, ch)
-	b.mu.Unlock()
-	close(ch)
+	defer b.mu.Unlock()
+	if _, ok := b.subs[ch]; ok {
+		delete(b.subs, ch)
+		close(ch)
+	}
 }
 
+// publish delivers ev to every subscriber without dropping it. A subscriber
+// that stays full for subTimeout is disconnected instead.
 func (b *broadcaster) publish(ev streamEvent) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for ch := range b.subs {
 		select {
 		case ch <- ev:
+			continue
 		default:
 		}
+		t := time.NewTimer(subTimeout)
+		select {
+		case ch <- ev:
+		case <-t.C:
+			delete(b.subs, ch)
+			close(ch)
+		}
+		t.Stop()
 	}
 }
 
 type server struct {
-	bcast *broadcaster
-	st    *store.Store
+	bcast    *broadcaster
+	st       *store.Store
+	wc       *watcher   // nil when live watching is off
+	loopback bool       // bound to a loopback address only
+	jobMu    sync.Mutex // one caption/index/refresh job at a time
+}
+
+// tryJob takes the job lock or answers 409 Conflict.
+func (s *server) tryJob(w http.ResponseWriter) bool {
+	if s.jobMu.TryLock() {
+		return true
+	}
+	http.Error(w, "another caption or index job is running; wait for it to finish", http.StatusConflict)
+	return false
+}
+
+func (s *server) endJob() { s.jobMu.Unlock() }
+
+// addSource remembers a folder and starts watching it live.
+func (s *server) addSource(path string, recurse bool) {
+	if s.st == nil {
+		return
+	}
+	s.st.AddSource(path, recurse)
+	if s.wc != nil {
+		s.wc.addTree(path, recurse)
+	}
+}
+
+// absPath returns path cleaned and made absolute.
+func absPath(path string) (string, error) {
+	if path == "" {
+		return "", errors.New("missing path")
+	}
+	return filepath.Abs(path)
+}
+
+// imagePath validates a client-supplied file path: it must be an image file
+// by extension. This keeps the file-serving and metadata endpoints from
+// reading or writing arbitrary files.
+func imagePath(path string) (string, error) {
+	p, err := absPath(path)
+	if err != nil {
+		return "", err
+	}
+	if !pipeline.IsImage(p) {
+		return "", fmt.Errorf("not an image file: %s", filepath.Base(p))
+	}
+	return p, nil
+}
+
+// isLoopbackHost reports whether host (with or without port) names this machine.
+func isLoopbackHost(host string) bool {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// guard blocks cross-site requests (CSRF) and, when bound to loopback,
+// requests for foreign host names (DNS rebinding).
+func (s *server) guard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.loopback && !isLoopbackHost(r.Host) {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			switch r.Header.Get("Sec-Fetch-Site") {
+			case "", "same-origin", "none":
+			default:
+				http.Error(w, "cross-site request refused", http.StatusForbidden)
+				return
+			}
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				if o := r.Header.Get("Origin"); o != "" && o != "http://"+r.Host && o != "https://"+r.Host {
+					http.Error(w, "cross-origin request refused", http.StatusForbidden)
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func newServer() *server {
@@ -159,7 +268,8 @@ func (s *server) handleModels(w http.ResponseWriter, r *http.Request) {
 	if host == "" {
 		host = "http://localhost:11434"
 	}
-	resp, err := http.Get(host + "/api/tags")
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Get(host + "/api/tags")
 	if err != nil {
 		http.Error(w, "cannot reach Ollama at "+host+" (is it running?)", http.StatusBadGateway)
 		return
@@ -207,17 +317,32 @@ func (s *server) handleCaption(w http.ResponseWriter, r *http.Request) {
 		req.Model = cfg.DefaultModel
 	}
 
+	folder, err := absPath(req.Folder)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	req.Folder = folder
+	if !req.DryRun {
+		if err := metadata.CheckExifTool(); err != nil {
+			http.Error(w, err.Error(), http.StatusFailedDependency)
+			return
+		}
+	}
+
 	cap, err := captioner.New(req.Provider, req.Model, cfg.OllamaHost, config.APIKey(req.Provider))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
+	if !s.tryJob(w) {
+		return
+	}
 	go func() {
+		defer s.endJob()
 		ctx := context.Background()
-		if s.st != nil {
-			s.st.AddSource(req.Folder, req.Recurse) // remember for auto-refresh/watch
-		}
+		s.addSource(req.Folder, req.Recurse) // remember for auto-refresh/watch
 		if files, err := pipeline.Walk(req.Folder, req.Recurse); err == nil {
 			s.bcast.publish(streamEvent{Status: "start", Total: len(files)})
 		}
@@ -268,6 +393,8 @@ func (s *server) handleStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush() // send headers now so the client's onopen fires before any job starts
 
 	ch := s.bcast.subscribe()
 	defer s.bcast.unsubscribe(ch)
@@ -299,9 +426,9 @@ type metadataPayload struct {
 func (s *server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		path := r.URL.Query().Get("path")
-		if path == "" {
-			http.Error(w, "missing path", http.StatusBadRequest)
+		path, err := imagePath(r.URL.Query().Get("path"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		m, err := metadata.Read(path)
@@ -318,14 +445,18 @@ func (s *server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if p.Path == "" {
-			http.Error(w, "missing path", http.StatusBadRequest)
+		path, err := imagePath(p.Path)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		m := metadata.Meta{Caption: p.Caption, Keywords: p.Keywords, Byline: p.Byline, Location: p.Location}
-		if err := metadata.Write(p.Path, m); err != nil {
+		if err := metadata.Replace(path, m); err != nil { // emptied fields are cleared
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
+		}
+		if s.st != nil && s.st.Has(path) {
+			s.indexOne(path) // keep search, dashboard and map current
 		}
 		w.WriteHeader(http.StatusOK)
 	default:
@@ -349,14 +480,22 @@ func (s *server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if req.Output == "" {
-		req.Output = "catalog.csv"
+	folder, err := absPath(req.Folder)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
 	}
+	out, err := catalogOutput(folder, req.Output)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	req.Output = out
 	if err := metadata.CheckExifTool(); err != nil {
 		http.Error(w, err.Error(), http.StatusFailedDependency)
 		return
 	}
-	files, err := pipeline.Walk(req.Folder, req.Recurse)
+	files, err := pipeline.Walk(folder, req.Recurse)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -377,4 +516,28 @@ func (s *server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	json.NewEncoder(w).Encode(map[string]any{"rows": len(rows), "output": req.Output})
+}
+
+// catalogOutput resolves and validates the catalog file path. A relative path
+// is placed in the source folder. Only .csv files are written, and an existing
+// path must be a regular file (not a symlink, directory or device).
+func catalogOutput(folder, output string) (string, error) {
+	if output == "" {
+		output = "catalog.csv"
+	}
+	if !strings.EqualFold(filepath.Ext(output), ".csv") {
+		return "", errors.New("catalog output must be a .csv file")
+	}
+	if !filepath.IsAbs(output) {
+		base := folder
+		if fi, err := os.Stat(folder); err == nil && !fi.IsDir() {
+			base = filepath.Dir(folder)
+		}
+		output = filepath.Join(base, output)
+	}
+	output = filepath.Clean(output)
+	if fi, err := os.Lstat(output); err == nil && !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("refusing to overwrite non-regular file %s", output)
+	}
+	return output, nil
 }

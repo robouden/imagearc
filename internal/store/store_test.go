@@ -1,0 +1,46 @@
+package store
+
+import (
+	"path/filepath"
+	"testing"
+)
+
+func TestSearchOddInput(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "x.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	s.Upsert(Photo{Path: "/a.jpg", Caption: "hello world"})
+	for _, q := range []string{"hello\x00", `"`, "-", "NEAR(", "hello\x01world"} {
+		if _, _, err := s.Search(Query{Text: q}); err != nil {
+			t.Errorf("%q: %v", q, err)
+		}
+	}
+	if !s.Has("/a.jpg") || s.Has("/b.jpg") {
+		t.Error("Has wrong")
+	}
+}
+
+func TestPathsUnder(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "x.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, p := range []string{"/p/a_b/1.jpg", "/p/a_b/sub/2.jpg", "/p/axb/3.jpg", "/p/A_B/4.jpg", "/p/a_b2/5.jpg"} {
+		s.Upsert(Photo{Path: p})
+	}
+	got, _ := s.PathsUnder("/p/a_b", true)
+	if len(got) != 2 {
+		t.Errorf("recurse: %v", got)
+	}
+	got, _ = s.PathsUnder("/p/a_b", false)
+	if len(got) != 1 || got[0] != "/p/a_b/1.jpg" {
+		t.Errorf("no recurse: %v", got)
+	}
+	s.DeleteTree("/p/a_b")
+	if s.Has("/p/a_b/sub/2.jpg") || !s.Has("/p/axb/3.jpg") || !s.Has("/p/a_b2/5.jpg") {
+		t.Error("DeleteTree wrong")
+	}
+}

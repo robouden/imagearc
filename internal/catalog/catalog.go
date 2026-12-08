@@ -27,21 +27,24 @@ func Write(path string, rows []Row) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-
 	w := csv.NewWriter(f)
-	defer w.Flush()
-
 	if err := w.Write(header); err != nil {
+		f.Close()
 		return err
 	}
 	for _, r := range rows {
 		rec := []string{r.Path, r.Filename, r.Caption, r.Keywords, r.Byline, r.Location, r.Date}
 		if err := w.Write(rec); err != nil {
+			f.Close()
 			return err
 		}
 	}
-	return w.Error()
+	w.Flush() // flush and close errors (e.g. disk full) must reach the caller
+	if err := w.Error(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // Read parses a CSV catalog file back into Rows.

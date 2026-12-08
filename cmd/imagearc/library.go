@@ -1,24 +1,18 @@
 package main
 
 import (
-	"bytes"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
-	"image"
-	"image/jpeg"
-	_ "image/png"
+	"errors"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 
-	"golang.org/x/image/draw"
-
 	"github.com/robouden/imagearc/internal/geocode"
+	"github.com/robouden/imagearc/internal/imageio"
 	"github.com/robouden/imagearc/internal/metadata"
 	"github.com/robouden/imagearc/internal/pipeline"
 	"github.com/robouden/imagearc/internal/store"
@@ -34,6 +28,7 @@ func photoFromMeta(path string, m metadata.Meta) store.Photo {
 	return store.Photo{
 		Path: path, Caption: m.Caption, Keywords: strings.Join(m.Keywords, ", "),
 		Byline: m.Byline, Location: loc, Date: m.Date, Lat: m.Lat, Lon: m.Lon,
+		MTime: metadata.ModTime(path),
 	}
 }
 
@@ -62,11 +57,22 @@ func (s *server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusFailedDependency)
 		return
 	}
-	if _, err := pipeline.Walk(req.Folder, req.Recurse); err != nil {
+	folder, err := absPath(req.Folder)
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	go s.reindex(req.Folder, req.Recurse, func(ev streamEvent) { s.bcast.publish(ev) })
+	if _, err := pipeline.Walk(folder, req.Recurse); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if !s.tryJob(w) {
+		return
+	}
+	go func() {
+		defer s.endJob()
+		s.reindexSources([]store.Source{{Path: folder, Recurse: req.Recurse}}, s.bcast.publish)
+	}()
 	w.WriteHeader(http.StatusAccepted)
 }
 
@@ -89,44 +95,59 @@ func (s *server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if !s.tryJob(w) {
+		return
+	}
 	go func() {
-		for _, src := range srcs {
-			s.reindex(src.Path, src.Recurse, func(ev streamEvent) { s.bcast.publish(ev) })
-		}
-		if len(srcs) == 0 {
-			s.bcast.publish(streamEvent{Status: "complete"})
-		}
+		defer s.endJob()
+		s.reindexSources(srcs, s.bcast.publish)
 	}()
 	w.WriteHeader(http.StatusAccepted)
 }
 
-// reindex incrementally indexes a folder: unchanged files (same mtime) are
-// skipped, changed/new files are re-read, entries for deleted files are pruned,
-// and the folder is recorded as a source. emit may be nil for silent runs.
-func (s *server) reindex(folder string, recurse bool, emit func(streamEvent)) {
-	if s.st == nil {
-		return
-	}
+// reindexSources incrementally indexes folders as one job: unchanged files
+// (same mtime) are skipped, changed/new files are re-read, entries for deleted
+// files are pruned, and each folder is recorded as a source. It emits exactly
+// one "start" (total over all folders) and one "complete". emit may be nil.
+func (s *server) reindexSources(srcs []store.Source, emit func(streamEvent)) {
 	send := func(ev streamEvent) {
 		if emit != nil {
 			emit(ev)
 		}
 	}
-	files, err := pipeline.Walk(folder, recurse)
-	if err != nil {
-		send(streamEvent{Status: "error", Error: err.Error()})
-		send(streamEvent{Status: "complete"})
+	defer send(streamEvent{Status: "complete"})
+	if s.st == nil {
 		return
 	}
-	send(streamEvent{Status: "start", Total: len(files)})
+	type job struct {
+		src   store.Source
+		files []string
+	}
+	var jobs []job
+	total := 0
+	for _, src := range srcs {
+		files, err := pipeline.Walk(src.Path, src.Recurse)
+		if err != nil {
+			send(streamEvent{Path: src.Path, Status: "error", Error: err.Error()})
+			continue
+		}
+		jobs = append(jobs, job{src, files})
+		total += len(files)
+	}
+	send(streamEvent{Status: "start", Total: total})
+	for _, j := range jobs {
+		s.indexFiles(j.src, j.files, send)
+	}
+}
+
+// indexFiles indexes one source folder's files and prunes deleted entries.
+func (s *server) indexFiles(src store.Source, files []string, send func(streamEvent)) {
 	present := make(map[string]bool, len(files))
 	for _, f := range files {
 		present[f] = true
-		if fi, err := os.Stat(f); err == nil {
-			if s.st.IsFresh(f, fi.ModTime().Unix()) {
-				send(streamEvent{Path: f, Status: "skipped"})
-				continue
-			}
+		if mt := metadata.ModTime(f); mt != 0 && s.st.IsFresh(f, mt) {
+			send(streamEvent{Path: f, Status: "skipped"})
+			continue
 		}
 		m, err := metadata.Read(f)
 		if err != nil {
@@ -136,15 +157,14 @@ func (s *server) reindex(folder string, recurse bool, emit func(streamEvent)) {
 		s.st.Upsert(photoFromMeta(f, m))
 		send(streamEvent{Path: f, Status: "done", Caption: m.Caption})
 	}
-	if known, err := s.st.PathsUnder(folder); err == nil {
+	if known, err := s.st.PathsUnder(src.Path, src.Recurse); err == nil {
 		for _, p := range known {
 			if !present[p] {
 				s.st.Delete(p)
 			}
 		}
 	}
-	s.st.AddSource(folder, recurse)
-	send(streamEvent{Status: "complete"})
+	s.addSource(src.Path, src.Recurse)
 }
 
 // indexOne reads and upserts a single image (used by the live watcher).
@@ -169,9 +189,9 @@ func (s *server) rescanSources() {
 	if err != nil {
 		return
 	}
-	for _, src := range srcs {
-		s.reindex(src.Path, src.Recurse, nil)
-	}
+	s.jobMu.Lock() // UI jobs started meanwhile get 409 instead of racing
+	defer s.jobMu.Unlock()
+	s.reindexSources(srcs, nil)
 }
 
 // handleSearch runs a full-text + filter query against the index.
@@ -188,6 +208,10 @@ func (s *server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		Location: q.Get("location"), Byline: q.Get("byline"),
 		Limit: limit, Offset: offset,
 	})
+	if errors.Is(err, store.ErrBadQuery) {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -231,9 +255,9 @@ func (s *server) handleStats(w http.ResponseWriter, r *http.Request) {
 
 // handleThumb serves a disk-cached, resized JPEG thumbnail for an image path.
 func (s *server) handleThumb(w http.ResponseWriter, r *http.Request) {
-	path := r.URL.Query().Get("path")
-	if path == "" {
-		http.Error(w, "missing path", http.StatusBadRequest)
+	path, err := imagePath(r.URL.Query().Get("path"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	cache := thumbCachePath(path)
@@ -248,15 +272,23 @@ func (s *server) handleThumb(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, cache)
 }
 
-// handleImage serves the full image; for RAW it serves the embedded preview.
+// handleImage serves the full image; for RAW it serves the embedded preview,
+// and formats browsers cannot show (TIFF) are converted to JPEG.
 func (s *server) handleImage(w http.ResponseWriter, r *http.Request) {
-	path := r.URL.Query().Get("path")
-	if path == "" {
-		http.Error(w, "missing path", http.StatusBadRequest)
+	path, err := imagePath(r.URL.Query().Get("path"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	if metadata.IsRAW(path) {
-		if b, err := rawPreview(path); err == nil {
+		if b, err := imageio.RawPreview(path); err == nil {
+			w.Header().Set("Content-Type", "image/jpeg")
+			w.Write(b)
+			return
+		}
+	}
+	if ext := strings.ToLower(filepath.Ext(path)); ext == ".tif" || ext == ".tiff" {
+		if b, err := imageio.PreviewJPEG(path, 2560, 90); err == nil {
 			w.Header().Set("Content-Type", "image/jpeg")
 			w.Write(b)
 			return
@@ -290,51 +322,12 @@ func thumbFresh(cache, src string) bool {
 }
 
 func makeThumb(src, cache string) error {
-	img, err := decodeImage(src)
+	b, err := imageio.PreviewJPEG(src, thumbMax, 82)
 	if err != nil {
 		return err
 	}
-	b := img.Bounds()
-	scale := float64(thumbMax) / float64(max(b.Dx(), b.Dy()))
-	if scale > 1 {
-		scale = 1
-	}
-	dst := image.NewRGBA(image.Rect(0, 0, int(float64(b.Dx())*scale), int(float64(b.Dy())*scale)))
-	draw.CatmullRom.Scale(dst, dst.Bounds(), img, b, draw.Over, nil)
 	if err := os.MkdirAll(filepath.Dir(cache), 0o755); err != nil {
 		return err
 	}
-	f, err := os.Create(cache)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	return jpeg.Encode(f, dst, &jpeg.Options{Quality: 82})
-}
-
-// decodeImage decodes an image, falling back to the embedded preview for RAW
-// or otherwise-undecodable files via exiftool.
-func decodeImage(path string) (image.Image, error) {
-	if f, err := os.Open(path); err == nil {
-		img, _, derr := image.Decode(f)
-		f.Close()
-		if derr == nil {
-			return img, nil
-		}
-	}
-	b, err := rawPreview(path)
-	if err != nil {
-		return nil, fmt.Errorf("cannot decode %s", filepath.Base(path))
-	}
-	return jpeg.Decode(bytes.NewReader(b))
-}
-
-// rawPreview extracts an embedded JPEG preview via exiftool.
-func rawPreview(path string) ([]byte, error) {
-	for _, tag := range []string{"-PreviewImage", "-JpgFromRaw", "-ThumbnailImage"} {
-		if b, err := exec.Command("exiftool", "-b", tag, path).Output(); err == nil && len(b) > 0 {
-			return b, nil
-		}
-	}
-	return nil, fmt.Errorf("no embedded preview in %s", filepath.Base(path))
+	return os.WriteFile(cache, b, 0o644)
 }

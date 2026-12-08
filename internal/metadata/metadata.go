@@ -21,8 +21,8 @@ type Meta struct {
 	Location string
 	Headline string
 	Date     string
-	Lat      *float64 // GPS latitude (decimal), nil if absent
-	Lon      *float64 // GPS longitude (decimal), nil if absent
+	Lat      *float64       // GPS latitude (decimal), nil if absent
+	Lon      *float64       // GPS longitude (decimal), nil if absent
 	Raw      map[string]any // extra/raw exiftool fields, populated on Read
 }
 
@@ -50,26 +50,75 @@ func CheckExifTool() error {
 	return nil
 }
 
-// Read runs exiftool -j on path and parses IPTC/XMP fields into a Meta.
+// SidecarPath returns the .xmp sidecar path used for RAW files.
+func SidecarPath(path string) string { return path + ".xmp" }
+
+// ModTime returns the newest modification time (Unix seconds) of path and,
+// for RAW files, its sidecar, so metadata edits in the sidecar count as changes.
+// It returns 0 if path cannot be read.
+func ModTime(path string) int64 {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	mt := fi.ModTime().Unix()
+	if IsRAW(path) {
+		if si, err := os.Stat(SidecarPath(path)); err == nil && si.ModTime().Unix() > mt {
+			mt = si.ModTime().Unix()
+		}
+	}
+	return mt
+}
+
+// Read runs exiftool -j on path and parses IPTC/XMP fields into a Meta. For a
+// RAW file with a sidecar, fields in the sidecar take precedence; date and GPS
+// fall back to the RAW file itself.
 func Read(path string) (Meta, error) {
-	var m Meta
-	cmd := exec.Command("exiftool", "-j", "-n",
+	files := []string{path}
+	if IsRAW(path) {
+		if _, err := os.Stat(SidecarPath(path)); err == nil {
+			files = append(files, SidecarPath(path))
+		}
+	}
+	args := append([]string{"-j", "-n",
 		"-DateTimeOriginal", "-Composite:GPSLatitude", "-Composite:GPSLongitude",
-		"-IPTC:All", "-XMP:All", path)
+		"-IPTC:All", "-XMP:All"}, files...)
+	cmd := exec.Command("exiftool", args...)
 	var out, stderr bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return m, fmt.Errorf("exiftool read failed: %w: %s", err, stderr.String())
+		return Meta{}, fmt.Errorf("exiftool read failed: %w: %s", err, stderr.String())
 	}
 	var results []map[string]any
 	if err := json.Unmarshal(out.Bytes(), &results); err != nil {
-		return m, fmt.Errorf("parsing exiftool output: %w", err)
+		return Meta{}, fmt.Errorf("parsing exiftool output: %w", err)
 	}
 	if len(results) == 0 {
-		return m, fmt.Errorf("no exiftool result for %s", path)
+		return Meta{}, fmt.Errorf("no exiftool result for %s", path)
 	}
-	raw := results[0]
+	m := fromMap(results[0])
+	if len(results) > 1 {
+		sc := fromMap(results[1])
+		m.Raw = sc.Raw
+		m.Caption = firstNonEmpty(sc.Caption, m.Caption)
+		m.Byline = firstNonEmpty(sc.Byline, m.Byline)
+		m.Location = firstNonEmpty(sc.Location, m.Location)
+		m.Headline = firstNonEmpty(sc.Headline, m.Headline)
+		m.Date = firstNonEmpty(sc.Date, m.Date)
+		if len(sc.Keywords) > 0 {
+			m.Keywords = sc.Keywords
+		}
+		if sc.Lat != nil && sc.Lon != nil {
+			m.Lat, m.Lon = sc.Lat, sc.Lon
+		}
+	}
+	return m, nil
+}
+
+// fromMap builds a Meta from one exiftool -j result object.
+func fromMap(raw map[string]any) Meta {
+	var m Meta
 	m.Raw = raw
 	m.Caption = firstString(raw, "Caption-Abstract", "Description")
 	m.Keywords = toStringSlice(firstVal(raw, "Keywords", "Subject"))
@@ -83,7 +132,14 @@ func Read(path string) (Meta, error) {
 	if lon, ok := firstFloat(raw, "GPSLongitude"); ok {
 		m.Lon = &lon
 	}
-	return m, nil
+	return m
+}
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }
 
 // firstFloat returns the first key parseable as a float64.
@@ -119,28 +175,40 @@ func firstVal(m map[string]any, keys ...string) any {
 }
 
 func firstString(m map[string]any, keys ...string) string {
-	v := firstVal(m, keys...)
-	if s, ok := v.(string); ok {
-		return s
+	s, _ := asString(firstVal(m, keys...))
+	return s
+}
+
+// asString converts an exiftool JSON value to text. exiftool emits values that
+// look numeric (a caption "1984", a keyword "2024") as JSON numbers.
+func asString(v any) (string, bool) {
+	switch t := v.(type) {
+	case string:
+		return t, true
+	case float64:
+		return strconv.FormatFloat(t, 'f', -1, 64), true
+	case bool:
+		return strconv.FormatBool(t), true
 	}
-	return ""
+	return "", false
 }
 
 func toStringSlice(v any) []string {
 	switch t := v.(type) {
 	case nil:
 		return nil
-	case string:
-		return []string{t}
 	case []any:
 		out := make([]string, 0, len(t))
 		for _, e := range t {
-			if s, ok := e.(string); ok {
+			if s, ok := asString(e); ok {
 				out = append(out, s)
 			}
 		}
 		return out
 	default:
+		if s, ok := asString(t); ok {
+			return []string{s}
+		}
 		return nil
 	}
 }
@@ -148,37 +216,41 @@ func toStringSlice(v any) []string {
 // buildWriteArgs constructs the exiftool argument list for writing m to targetPath.
 // Factored out from Write so it can be unit-tested without exiftool installed.
 // targetPath is the file exiftool should be invoked against (sidecar .xmp for RAW,
-// the original file otherwise).
-func buildWriteArgs(targetPath string, m Meta, overwriteOriginal bool) []string {
+// the original file otherwise). An .xmp target gets only XMP tags. With clear
+// set, empty Caption, Keywords, Byline and Location delete the existing values.
+func buildWriteArgs(targetPath string, m Meta, overwriteOriginal, clear bool) []string {
+	iptc := !strings.EqualFold(filepath.Ext(targetPath), ".xmp")
 	args := []string{}
-	if m.Caption != "" {
-		args = append(args,
-			"-IPTC:Caption-Abstract="+m.Caption,
-			"-XMP-dc:Description="+m.Caption,
-		)
+	if iptc {
+		// Store IPTC text as UTF-8; the default (Latin) turns other scripts into "?".
+		args = append(args, "-IPTC:CodedCharacterSet=UTF8")
 	}
-	if len(m.Keywords) > 0 {
-		for _, kw := range m.Keywords {
-			args = append(args, "-IPTC:Keywords="+kw, "-XMP-dc:Subject="+kw)
+	set := func(iptcTag, xmpTag, val string) {
+		if val == "" && !clear {
+			return
+		}
+		if iptc && iptcTag != "" {
+			args = append(args, "-IPTC:"+iptcTag+"="+val)
+		}
+		if xmpTag != "" {
+			args = append(args, "-"+xmpTag+"="+val)
 		}
 	}
-	if m.Byline != "" {
-		args = append(args,
-			"-IPTC:By-line="+m.Byline,
-			"-XMP-dc:Creator="+m.Byline,
-		)
+	set("Caption-Abstract", "XMP-dc:Description", m.Caption)
+	if len(m.Keywords) > 0 {
+		for _, kw := range m.Keywords {
+			set("Keywords", "XMP-dc:Subject", kw)
+		}
+	} else {
+		set("Keywords", "XMP-dc:Subject", "")
 	}
-	if m.Location != "" {
-		args = append(args,
-			"-IPTC:Sub-location="+m.Location,
-			"-XMP-iptcCore:Location="+m.Location,
-		)
-	}
+	set("By-line", "XMP-dc:Creator", m.Byline)
+	set("Sub-location", "XMP-iptcCore:Location", m.Location)
 	if m.Headline != "" {
-		args = append(args, "-IPTC:Headline="+m.Headline)
+		set("Headline", "XMP-photoshop:Headline", m.Headline)
 	}
 	if m.Date != "" {
-		args = append(args, "-IPTC:DateCreated="+m.Date)
+		set("DateCreated", "", m.Date)
 	}
 	if overwriteOriginal {
 		args = append(args, "-overwrite_original")
@@ -187,14 +259,21 @@ func buildWriteArgs(targetPath string, m Meta, overwriteOriginal bool) []string 
 	return args
 }
 
-// Write persists m for path via exiftool. RAW files get an .xmp sidecar written
-// alongside them (Lightroom convention: <path>.xmp); JPEG/TIFF are edited in place.
-func Write(path string, m Meta) error {
+// Write persists m for path via exiftool. Empty fields leave existing values
+// alone. RAW files get an .xmp sidecar written alongside them (<path>.xmp);
+// JPEG/TIFF are edited in place.
+func Write(path string, m Meta) error { return write(path, m, false) }
+
+// Replace is like Write but empty Caption, Keywords, Byline and Location clear
+// the stored values, as when a user empties a field in the editor.
+func Replace(path string, m Meta) error { return write(path, m, true) }
+
+func write(path string, m Meta, clear bool) error {
 	if err := CheckExifTool(); err != nil {
 		return err
 	}
 	if IsRAW(path) {
-		sidecar := path + ".xmp"
+		sidecar := SidecarPath(path)
 		// Create the sidecar from scratch if it doesn't exist yet.
 		if _, err := os.Stat(sidecar); os.IsNotExist(err) {
 			create := exec.Command("exiftool", "-o", sidecar, path)
@@ -204,11 +283,9 @@ func Write(path string, m Meta) error {
 				return fmt.Errorf("creating xmp sidecar: %w: %s", err, stderr.String())
 			}
 		}
-		args := buildWriteArgs(sidecar, m, true)
-		return runExifTool(args)
+		return runExifTool(buildWriteArgs(sidecar, m, true, clear))
 	}
-	args := buildWriteArgs(path, m, true)
-	return runExifTool(args)
+	return runExifTool(buildWriteArgs(path, m, true, clear))
 }
 
 func runExifTool(args []string) error {

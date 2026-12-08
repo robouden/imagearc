@@ -11,6 +11,9 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/robouden/imagearc/internal/imageio"
+	"github.com/robouden/imagearc/internal/metadata"
 )
 
 // OllamaProvider captions images via a local Ollama server's /api/generate endpoint
@@ -56,9 +59,9 @@ type ollamaGenerateResponse struct {
 func (p *OllamaProvider) Caption(ctx context.Context, r Request) (Result, error) {
 	var res Result
 
-	data, err := os.ReadFile(r.ImagePath)
+	data, err := loadImage(r.ImagePath)
 	if err != nil {
-		return res, fmt.Errorf("reading image: %w", err)
+		return res, err
 	}
 	encoded := base64.StdEncoding.EncodeToString(data)
 
@@ -106,6 +109,27 @@ func (p *OllamaProvider) Caption(ctx context.Context, r Request) (Result, error)
 	}
 
 	return ParseOllamaText(genResp.Response), nil
+}
+
+// maxImageEdge caps the longest edge sent to vision models. They downscale
+// internally anyway; sending full-size RAWs as base64 wastes memory and time.
+const maxImageEdge = 1568
+
+// loadImage returns a downscaled JPEG of the image. RAW files use their
+// embedded preview. If decoding fails, a non-RAW file is sent as-is.
+func loadImage(path string) ([]byte, error) {
+	b, err := imageio.PreviewJPEG(path, maxImageEdge, 90)
+	if err == nil {
+		return b, nil
+	}
+	if metadata.IsRAW(path) {
+		return nil, fmt.Errorf("reading image: %w", err)
+	}
+	b, rerr := os.ReadFile(path)
+	if rerr != nil {
+		return nil, fmt.Errorf("reading image: %w", rerr)
+	}
+	return b, nil
 }
 
 // ParseOllamaText splits a model's free-text response into Caption and Keywords,
